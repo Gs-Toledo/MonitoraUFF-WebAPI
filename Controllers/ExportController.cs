@@ -220,6 +220,6 @@ public class ExportController : ControllerBase
 
         string sanitizedCameraName = string.Join("_", cameraName.Split(Path.GetInvalidFileNameChars()));
 
-        return $"{startTimeStr}-{endTimeStr} --- {dateStr} --- {sanitizedCameraName}.mp4";
+        return $"{dateStr} --- {startTimeStr}-{endTimeStr} --- {sanitizedCameraName}.mp4";
     }
 }
