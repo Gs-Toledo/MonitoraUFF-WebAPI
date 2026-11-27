@@ -31,6 +31,16 @@ public class CameraRepository : ICameraRepository
             .ToListAsync();
     }
 
+    public async Task<IEnumerable<Camera>> GetActiveAsync(int? zoneminderInstanceId = null)
+    {
+        var query = _context.Cameras.Where(c => c.IsActive);
+        if (zoneminderInstanceId is int instanceId)
+        {
+            query = query.Where(c => c.ZoneminderInstanceId == instanceId);
+        }
+        return await query.OrderBy(c => c.Name).ToListAsync();
+    }
+
     public async Task AddAsync(Camera entity)
     {
         await _context.Cameras.AddAsync(entity);

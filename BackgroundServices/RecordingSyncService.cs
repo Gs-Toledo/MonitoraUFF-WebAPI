@@ -1,79 +1,89 @@
-﻿using System.Globalization;
-using MonitoraUFF_API.Core.Entities;
 using MonitoraUFF_API.Core.Interfaces;
 
 namespace MonitoraUFF_API.BackgroundServices;
 
+/// <summary>Seção "Sync" da configuração.</summary>
+public class SyncOptions
+{
+    /// <summary>Intervalo entre ciclos de sincronização.</summary>
+    public int IntervalMinutes { get; set; } = 15;
+
+    /// <summary>Quantos dias buscar para uma câmera que ainda não tem nada no catálogo.</summary>
+    public int InitialLookbackDays { get; set; } = 7;
+}
+
+/// <summary>
+/// Sincronização periódica do catálogo: a cada ciclo, importa as câmeras de cada instância
+/// e os eventos novos de cada câmera. Falhas são isoladas por instância e por câmera.
+/// </summary>
 public class RecordingSyncService : BackgroundService
 {
+    // Reconsulta um trecho já catalogado para não perder eventos que terminaram depois do ciclo anterior.
+    private static readonly TimeSpan Overlap = TimeSpan.FromHours(1);
+
     private readonly ILogger<RecordingSyncService> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly SyncOptions _options;
 
-    public RecordingSyncService(ILogger<RecordingSyncService> logger, IServiceScopeFactory scopeFactory)
+    public RecordingSyncService(ILogger<RecordingSyncService> logger, IServiceScopeFactory scopeFactory,
+        Microsoft.Extensions.Options.IOptions<SyncOptions> options)
     {
         _logger = logger;
         _scopeFactory = scopeFactory;
+        _options = options.Value;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Serviço de Sincronização de Gravações iniciado.");
+        var interval = TimeSpan.FromMinutes(Math.Max(1, _options.IntervalMinutes));
+        _logger.LogInformation("Sincronização do catálogo iniciada; intervalo de {Interval}.", interval);
 
-        while (!stoppingToken.IsCancellationRequested)
+        using var timer = new PeriodicTimer(interval);
+        do
         {
-            _logger.LogInformation("Iniciando ciclo de sincronização de gravações do ZoneMinder...");
+            await RunCycleAsync(stoppingToken);
+        } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
 
-            // Usa um 'scope' para obter instâncias 'scoped' (como os repositórios)
-            // dentro de um serviço 'singleton'
-            using (var scope = _scopeFactory.CreateScope())
+    private async Task RunCycleAsync(CancellationToken ct)
+    {
+        // O serviço é singleton e os repositórios têm ciclo por requisição: cada ciclo cria
+        // seu próprio escopo, para não compartilhar o mesmo contexto de banco entre ciclos.
+        using var scope = _scopeFactory.CreateScope();
+        var instances = scope.ServiceProvider.GetRequiredService<IZoneminderRepository>();
+        var cameras = scope.ServiceProvider.GetRequiredService<ICameraRepository>();
+        var recordings = scope.ServiceProvider.GetRequiredService<IRecordingRepository>();
+        var catalog = scope.ServiceProvider.GetRequiredService<IRecordingCatalogService>();
+
+        var now = DateTime.Now;
+        foreach (var instance in await instances.GetAllAsync())
+        {
+            try
             {
-                var zoneminderRepo = scope.ServiceProvider.GetRequiredService<IZoneminderRepository>();
-                var cameraRepo = scope.ServiceProvider.GetRequiredService<ICameraRepository>();
-                var recordingRepo = scope.ServiceProvider.GetRequiredService<IRecordingRepository>();
-                var zmService = scope.ServiceProvider.GetRequiredService<IZoneMinderService>();
-
-                try
-                {
-                    var instances = await zoneminderRepo.GetAllAsync();
-                    foreach (var instance in instances)
-                    {
-                        var cameras = await cameraRepo.GetByZoneminderInstanceIdAsync(instance.Id);
-                        foreach (var camera in cameras)
-                        {
-                            var zmRecordings = await zmService.GetRecordingsForMonitor(instance, camera.Id);
-
-                            foreach (var zmRecording in zmRecordings)
-                            {
-                                var existingRecording = await recordingRepo.FindByEventIdAsync(camera.Id, zmRecording.EventId);
-                                if (existingRecording == null)
-                                {
-                                    if (DateTime.TryParse(zmRecording.StartTime, out var startTime) &&
-                                        double.TryParse(zmRecording.Length, NumberStyles.Any, CultureInfo.InvariantCulture, out var lengthSeconds))
-                                    {
-                                        var newRecording = new Recording
-                                        {
-                                            EventId = zmRecording.EventId,
-                                            CameraId = camera.Id,
-                                            StartTime = startTime,
-                                            EndTime = startTime.AddSeconds(lengthSeconds),
-                                            RecordingUrl = $"/api/recordings/instance/{instance.Id}/download/{zmRecording.EventId}"
-                                        };
-                                        await recordingRepo.AddAsync(newRecording);
-                                        _logger.LogInformation("Nova gravação (Evento ID: {EventId}) da câmera {CameraName} sincronizada.", zmRecording.EventId, camera.Name);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Ocorreu um erro durante o ciclo de sincronização.");
-                }
+                await catalog.SyncCamerasAsync(instance, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Instância {InstanceUrl} indisponível neste ciclo.", instance.UrlServer);
+                continue;
             }
 
-            _logger.LogInformation("Ciclo de sincronização finalizado. Próxima execução em 1 hora.");
-            await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
+            foreach (var camera in await cameras.GetActiveAsync(instance.Id))
+            {
+                try
+                {
+                    var latest = await recordings.GetLatestStartTimeAsync(camera.Id);
+                    var from = latest is DateTime last ? last - Overlap : now.AddDays(-_options.InitialLookbackDays);
+                    await catalog.SyncRecordingsAsync(instance, camera, from, now, ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _logger.LogWarning(ex, "Falha ao sincronizar a câmera {CameraName} da instância {InstanceUrl}.",
+                        camera.Name, instance.UrlServer);
+                }
+            }
         }
+
+        _logger.LogInformation("Ciclo de sincronização concluído.");
     }
 }
