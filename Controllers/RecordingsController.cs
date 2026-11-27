@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
+using MonitoraUFF_API.Application;
 using MonitoraUFF_API.Application.DTOs;
 using MonitoraUFF_API.Core.Interfaces;
 
@@ -8,62 +9,66 @@ namespace MonitoraUFF_API.Controllers;
 [Route("api/recordings")]
 public class RecordingsController : ControllerBase
 {
+    // Limita o intervalo de uma consulta para não sobrecarregar as instâncias.
+    private static readonly TimeSpan MaxWindow = TimeSpan.FromDays(31);
+
     private readonly ICameraRepository _cameraRepository;
     private readonly IZoneminderRepository _zoneminderRepository;
-    private readonly IZoneMinderService _zoneMinderService;
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IRecordingRepository _recordingRepository;
+    private readonly IRecordingCatalogService _catalog;
+    private readonly IMediaLinkService _links;
 
-    public RecordingsController(ICameraRepository cameraRepository, IZoneminderRepository zoneminderRepository, IZoneMinderService zoneMinderService, IHttpClientFactory httpClientFactory)
+    public RecordingsController(ICameraRepository cameraRepository, IZoneminderRepository zoneminderRepository,
+        IRecordingRepository recordingRepository, IRecordingCatalogService catalog, IMediaLinkService links)
     {
         _cameraRepository = cameraRepository;
         _zoneminderRepository = zoneminderRepository;
-        _zoneMinderService = zoneMinderService;
-        _httpClientFactory = httpClientFactory;
+        _recordingRepository = recordingRepository;
+        _catalog = catalog;
+        _links = links;
     }
 
-    [HttpGet("instance/{instanceId}/camera/{cameraId}")]
-    public async Task<ActionResult<IEnumerable<RecordingDto>>> GetRecordingsForCamera(int instanceId, int cameraId)
+    /// <summary>
+    /// Gravações de uma câmera no intervalo (RF06). Sem intervalo, considera o dia corrente.
+    /// O intervalo é sincronizado sob demanda com a instância e a resposta vem do catálogo.
+    /// </summary>
+    [HttpGet("instance/{instanceId:int}/camera/{cameraId:int}")]
+    public async Task<ActionResult<RecordingsResponseDto>> GetRecordingsForCamera(int instanceId, int cameraId,
+        [FromQuery] DateTime? from, [FromQuery] DateTime? to, CancellationToken ct)
     {
+        var start = from ?? DateTime.Today;
+        var end = to ?? start.AddDays(1);
+        if (end <= start || end - start > MaxWindow)
+        {
+            return BadRequest($"Intervalo inválido: o fim deve ser posterior ao início e o período não pode passar de {MaxWindow.TotalDays} dias.");
+        }
+
+        var camera = await _cameraRepository.GetByIdAsync(cameraId);
+        if (camera is null || camera.ZoneminderInstanceId != instanceId)
+        {
+            return NotFound("Câmera não encontrada nesta instância do ZoneMinder.");
+        }
+
         var instance = await _zoneminderRepository.GetByIdAsync(instanceId);
-        if (instance == null) return NotFound("Instância do ZoneMinder não encontrada.");
+        if (instance is null)
+        {
+            return NotFound("Instância do ZoneMinder não encontrada.");
+        }
 
-        // busca a camera dentro do escopo da instancia
-        var camera = (await _cameraRepository.GetByZoneminderInstanceIdAsync(instanceId))
-                       .FirstOrDefault(c => c.Id == cameraId);
-        if (camera == null) return NotFound("Câmera não encontrada nesta instância do ZoneMinder.");
-
-        // var apiUrl = $"{Request.Scheme}://{Request.Host}{Request.PathBase}";
-
-        var recordings = await _zoneMinderService.GetRecordingsForMonitor(instance, camera.Id);
-        return Ok(recordings);
+        var result = await _catalog.GetRecordingsAsync(instance, camera, start, end, ct);
+        return Ok(new RecordingsResponseDto
+        {
+            InstanceReachable = result.InstanceReachable,
+            Recordings = result.Recordings.Select(r => r.ToDto(camera, _links)).ToList()
+        });
     }
 
-    [HttpGet("instance/{instanceId}/download/{eventId}")]
-    public async Task<IActionResult> DownloadRecording(int instanceId, string eventId)
+    /// <summary>Uma gravação catalogada, com links de reprodução e download.</summary>
+    [HttpGet("camera/{cameraId:int}/event/{eventId}")]
+    public async Task<ActionResult<RecordingDto>> GetRecording(int cameraId, string eventId)
     {
-        var instance = await _zoneminderRepository.GetByIdAsync(instanceId);
-        if (instance == null)
-        {
-            return NotFound("Instância do ZoneMinder não encontrada para este download.");
-        }
-
-        var client = _httpClientFactory.CreateClient();
-        var zmUrl = $"{instance.UrlServer}/index.php?view=video&eid={eventId}&export=1&user={instance.User}&pass={instance.Password}";
-
-        try
-        {
-            var response = await client.GetAsync(zmUrl, HttpCompletionOption.ResponseHeadersRead);
-            response.EnsureSuccessStatusCode();
-
-            var stream = await response.Content.ReadAsStreamAsync();
-            var contentType = response.Content.Headers.ContentType?.ToString() ?? "video/mp4";
-            var fileName = $"recording_{instanceId}_{eventId}.mp4";
-
-            return File(stream, contentType, fileName);
-        }
-        catch (Exception ex)
-        {
-            return StatusCode(500, $"Erro ao fazer proxy do download: {ex.Message}");
-        }
+        var camera = await _cameraRepository.GetByIdAsync(cameraId);
+        var recording = camera is null ? null : await _recordingRepository.FindByEventIdAsync(cameraId, eventId);
+        return recording is null ? NotFound() : Ok(recording.ToDto(camera!, _links));
     }
 }
