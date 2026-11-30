@@ -32,6 +32,42 @@ public class RecordingRepository : IRecordingRepository
             .ToListAsync();
     }
 
+    public async Task<IReadOnlyList<Recording>> GetByCameraAndPeriodAsync(int cameraId, DateTime from, DateTime to)
+    {
+        return await _context.Recordings
+            .Where(r => r.CameraId == cameraId && r.StartTime <= to && r.EndTime >= from)
+            .OrderBy(r => r.StartTime)
+            .ToListAsync();
+    }
+
+    public async Task<HashSet<string>> GetKnownEventIdsAsync(int cameraId, IEnumerable<string> eventIds)
+    {
+        var ids = eventIds.Distinct().ToList();
+        if (ids.Count == 0)
+        {
+            return new HashSet<string>();
+        }
+
+        var known = await _context.Recordings
+            .Where(r => r.CameraId == cameraId && ids.Contains(r.EventId))
+            .Select(r => r.EventId)
+            .ToListAsync();
+        return known.ToHashSet();
+    }
+
+    public async Task<DateTime?> GetLatestStartTimeAsync(int cameraId)
+    {
+        return await _context.Recordings
+            .Where(r => r.CameraId == cameraId)
+            .MaxAsync(r => (DateTime?)r.StartTime);
+    }
+
+    public async Task AddRangeAsync(IEnumerable<Recording> entities)
+    {
+        await _context.Recordings.AddRangeAsync(entities);
+        await _context.SaveChangesAsync();
+    }
+
     public async Task AddAsync(Recording entity)
     {
         await _context.Recordings.AddAsync(entity);

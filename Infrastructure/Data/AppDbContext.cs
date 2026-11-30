@@ -25,6 +25,24 @@ public class AppDbContext : DbContext
             .HasOne(r => r.Camera)
             .WithMany(c => c.Recordings)
             .HasForeignKey(r => r.CameraId);
+
+        // Um monitor só pode aparecer uma vez por instância.
+        modelBuilder.Entity<Camera>()
+            .HasIndex(c => new { c.ZoneminderInstanceId, c.ZmMonitorId })
+            .IsUnique();
+
+        // O par câmera + evento identifica uma gravação; o índice por início
+        // atende à consulta por período.
+        modelBuilder.Entity<Recording>()
+            .Property(r => r.EventId)
+            .HasMaxLength(32);
+
+        modelBuilder.Entity<Recording>()
+            .HasIndex(r => new { r.CameraId, r.EventId })
+            .IsUnique();
+
+        modelBuilder.Entity<Recording>()
+            .HasIndex(r => new { r.CameraId, r.StartTime });
     }
 }
 

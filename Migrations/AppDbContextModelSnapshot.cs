@@ -33,6 +33,9 @@ namespace MonitoraUFF_API.Migrations
                     b.Property<string>("Coordinates")
                         .HasColumnType("longtext");
 
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("tinyint(1)");
+
                     b.Property<bool>("IsSavingRecords")
                         .HasColumnType("tinyint(1)");
 
@@ -44,12 +47,16 @@ namespace MonitoraUFF_API.Migrations
                         .IsRequired()
                         .HasColumnType("longtext");
 
+                    b.Property<int>("ZmMonitorId")
+                        .HasColumnType("int");
+
                     b.Property<int>("ZoneminderInstanceId")
                         .HasColumnType("int");
 
                     b.HasKey("Id");
 
-                    b.HasIndex("ZoneminderInstanceId");
+                    b.HasIndex("ZoneminderInstanceId", "ZmMonitorId")
+                        .IsUnique();
 
                     b.ToTable("Cameras");
                 });
@@ -70,7 +77,8 @@ namespace MonitoraUFF_API.Migrations
 
                     b.Property<string>("EventId")
                         .IsRequired()
-                        .HasColumnType("longtext");
+                        .HasMaxLength(32)
+                        .HasColumnType("varchar(32)");
 
                     b.Property<string>("RecordingUrl")
                         .IsRequired()
@@ -81,7 +89,10 @@ namespace MonitoraUFF_API.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("CameraId");
+                    b.HasIndex("CameraId", "EventId")
+                        .IsUnique();
+
+                    b.HasIndex("CameraId", "StartTime");
 
                     b.ToTable("Recordings");
                 });
